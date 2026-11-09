@@ -125,22 +125,37 @@ export function startBridgePoller({
         if (!row.id || seenIds.has(row.id)) continue;
         seenIds.add(row.id);
 
-        const chatUser = String(row.chat_jid || '').split('@')[0].split(':')[0].replace(/\D/g, '');
+        const rawChat = String(row.chat_jid || '');
+        // STRICT PRIVACY SHIELD:
+        // Ignore all group chats (@g.us), status/broadcasts (@broadcast), and newsletters
+        if (rawChat.endsWith('@g.us') || rawChat.includes('@broadcast') || rawChat.includes('@newsletter')) {
+          continue;
+        }
+
+        const chatUser = rawChat.split('@')[0].split(':')[0].replace(/\D/g, '');
         const senderUser = String(row.sender || '').split('@')[0].split(':')[0].replace(/\D/g, '');
 
-        // Respond if this message is in self-chat (chat or sender matches our phone/LID)
-        const isSelfChat = selfIdentities.has(chatUser) || selfIdentities.has(senderUser);
+        // STRICT SELF-CHAT FILTER:
+        // When using Pesa as a companion linked device on your personal WhatsApp, Pesa must
+        // ONLY respond to messages in "Message Yourself" where BOTH the chat destination
+        // AND the sender match your own phone number / LID.
+        // If chatUser is someone else (a friend, client, family member), it is a regular conversation
+        // with another person and MUST NEVER be intercepted or leaked into Pesa!
+        const isSelfChat = selfIdentities.has(chatUser) && selfIdentities.has(senderUser);
         if (!isSelfChat) {
           continue;
         }
 
         const text = String(row.content || '').trim();
-        // Skip Pesa's own replies
+        // Skip Pesa's own replies & error alerts to prevent self-trigger loops
         if (
           text.startsWith('✅') ||
           text.startsWith('🎙️') ||
           text.startsWith('↩️') ||
-          text.startsWith('Pesa ›') ||
+          text.startsWith('⚠️') ||
+          text.startsWith('🧹') ||
+          text.startsWith('🤖') ||
+          text.startsWith('Pesa') ||
           text.startsWith('**October') ||
           text.startsWith('**November') ||
           text.startsWith('👋') ||
@@ -195,6 +210,7 @@ export function startBridgePoller({
           if (errStr.includes('credit balance is too low')) {
             userMsg = '⚠️ Anthropic credit balance is too low. Please top up at console.anthropic.com or configure GROQ_API_KEY in Render.';
           }
+          botSentSignatures.add(userMsg.trim());
           await sendWhatsAppMessage(cleanChatJid, userMsg).catch(() => {});
         }
       }

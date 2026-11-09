@@ -37,6 +37,7 @@ import {
   extractMetaWebhookMessages,
   processIncomingWhatsAppMessage,
 } from '../src/index.js';
+import { runAgentTurn } from '../src/agent.js';
 import { auditSheet } from '../scripts/check-sheet.js';
 
 /**
@@ -717,4 +718,15 @@ test('25. processIncomingWhatsAppMessage deduplicates message IDs and serializes
   assert.equal(second.reason, 'duplicate_message');
   assert.equal(sent.length, 1);
 });
+
+test('26. runAgentTurn clears memory on "reset" or "clear memory"', async () => {
+  const { client } = buildFakeBudgetTrackerWorkbook();
+  const res = await runAgentTurn({
+    userKey: 'test-user',
+    text: 'clear memory',
+    sheetsClient: client,
+  });
+  assert.equal(res.reply.includes('cleared'), true);
+});
+
 

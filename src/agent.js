@@ -95,6 +95,21 @@ export async function runAgentTurn({
   anthropicClient = null,
   now = new Date(),
 }) {
+  const trimmed = String(text || '').trim().toLowerCase();
+  if (
+    trimmed === 'reset' ||
+    trimmed === 'clear memory' ||
+    trimmed === 'clear history' ||
+    trimmed === '/reset' ||
+    trimmed === 'forget'
+  ) {
+    clearChatHistory(userKey);
+    return {
+      reply: '🧹 Conversation memory cleared! Pesa is ready with a clean slate for financial tracking.',
+      toolCalls: [],
+    };
+  }
+
   const settings = await sheetsClient.getSettings();
   const systemPrompt = buildSystemPrompt({ settings, now, voiceTranscript });
   const tools = buildToolDefinitions(settings);
