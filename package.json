@@ -15,6 +15,7 @@
     "check-sheet": "node scripts/check-sheet.js",
     "repair-formulas": "node scripts/repair-formulas.js",
     "ping": "node scripts/ping.js",
+    "auth-google": "node scripts/auth-google.js",
     "export-session": "node scripts/export-session.js",
     "test": "node --test test/*.test.js"
   },

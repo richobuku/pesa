@@ -92,6 +92,8 @@ export async function runAgentTurn({
   voiceTranscript = null,
   media = null,
   sheetsClient,
+  calendarClient = null,
+  gmailClient = null,
   anthropicClient = null,
   now = new Date(),
 }) {
@@ -133,6 +135,8 @@ export async function runAgentTurn({
         text,
         media,
         sheetsClient,
+        calendarClient,
+        gmailClient,
         userKey,
         now,
         toolCallsExecuted,
@@ -155,6 +159,8 @@ export async function runAgentTurn({
           text,
           media,
           sheetsClient,
+          calendarClient,
+          gmailClient,
           userKey,
           now,
           toolCallsExecuted,
@@ -172,6 +178,8 @@ export async function runAgentTurn({
       text,
       media,
       sheetsClient,
+      calendarClient,
+      gmailClient,
       userKey,
       now,
       toolCallsExecuted,
@@ -205,6 +213,8 @@ async function runAnthropicLoop({
   text,
   media,
   sheetsClient,
+  calendarClient,
+  gmailClient,
   userKey,
   now,
   toolCallsExecuted,
@@ -283,6 +293,8 @@ async function runAnthropicLoop({
       try {
         result = await executeToolCall(block.name, block.input || {}, {
           sheetsClient,
+          calendarClient,
+          gmailClient,
           userKey,
           now,
         });
@@ -401,6 +413,8 @@ async function runGroqFallbackLoop({
   text,
   media,
   sheetsClient,
+  calendarClient,
+  gmailClient,
   userKey,
   now,
   toolCallsExecuted,
@@ -541,6 +555,8 @@ async function runGroqFallbackLoop({
       try {
         result = await executeToolCall(fnName, fnArgs, {
           sheetsClient,
+          calendarClient,
+          gmailClient,
           userKey,
           now,
         });

@@ -25,6 +25,8 @@ import {
   simulateDebtPayoff,
   toISODate,
 } from './finance.js';
+import { GoogleCalendarClient } from './calendar.js';
+import { GmailClient } from './gmail.js';
 
 /**
  * Per-user stack of recently logged codes in this session so `undo_last` works reliably.
@@ -503,13 +505,348 @@ export function buildToolDefinitions(settings = {}) {
         required: ['monthly_budget'],
       },
     },
+    {
+      name: 'list_calendar_events',
+      description:
+        'List or search Google Calendar events in a date range (e.g. today, this week, or matching a keyword/person). Always call this before rescheduling or canceling an event if you do not already have the event_id.',
+      input_schema: {
+        type: 'object',
+        properties: {
+          start_date: {
+            type: 'string',
+            description: 'Start date or ISO datetime (e.g. "2026-12-08", "today", or "2026-12-08T00:00:00+03:00"). Defaults to start of today.',
+          },
+          end_date: {
+            type: 'string',
+            description: 'End date or ISO datetime (e.g. "2026-12-14" or "2026-12-08T23:59:59+03:00"). Defaults to 7 days after start_date.',
+          },
+          query: {
+            type: 'string',
+            description: 'Optional search keyword (meeting title, person name, location).',
+          },
+          max_results: {
+            type: 'number',
+            description: 'Maximum number of events to return (default 20).',
+          },
+        },
+      },
+    },
+    {
+      name: 'create_calendar_event',
+      description:
+        'Create a Google Calendar event and optionally send calendar invites to attendees and attach a Google Meet link.',
+      input_schema: {
+        type: 'object',
+        properties: {
+          summary: { type: 'string', description: 'Event title (e.g. "Smartvet Africa sync with John").' },
+          start_time: {
+            type: 'string',
+            description: 'Start date/time in ISO format in Africa/Kampala (e.g. "2026-12-09T14:00:00+03:00") or "YYYY-MM-DD" for an all-day event.',
+          },
+          end_time: {
+            type: 'string',
+            description: 'Optional end date/time in ISO format. If omitted, defaults to start_time + duration_minutes (default 60 min).',
+          },
+          duration_minutes: {
+            type: 'number',
+            description: 'Duration in minutes if end_time is omitted (default 60).',
+          },
+          description: { type: 'string', description: 'Optional agenda or notes.' },
+          location: { type: 'string', description: 'Optional physical location or venue.' },
+          attendees: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Optional list of attendee email addresses to invite (e.g. ["john@example.com"]).',
+          },
+          add_meet_link: {
+            type: 'boolean',
+            description: 'Set true to attach a Google Meet video call link.',
+          },
+        },
+        required: ['summary', 'start_time'],
+      },
+    },
+    {
+      name: 'update_calendar_event',
+      description:
+        'Reschedule (change date/time) or edit an existing Google Calendar event (title, location, description, attendees). Automatically notifies invited attendees of the change.',
+      input_schema: {
+        type: 'object',
+        properties: {
+          event_id: { type: 'string', description: 'Google Calendar event ID from list_calendar_events.' },
+          summary: { type: 'string', description: 'Optional new title.' },
+          start_time: {
+            type: 'string',
+            description: 'Optional new start date/time in ISO format (e.g. "2026-12-11T10:00:00+03:00") or "YYYY-MM-DD".',
+          },
+          end_time: {
+            type: 'string',
+            description: 'Optional new end date/time in ISO format. If omitted when start_time changes, keeps original event duration.',
+          },
+          duration_minutes: { type: 'number', description: 'Optional new duration in minutes.' },
+          description: { type: 'string', description: 'Optional updated description/agenda.' },
+          location: { type: 'string', description: 'Optional updated location.' },
+          attendees: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Optional full updated list of attendee email addresses.',
+          },
+        },
+        required: ['event_id'],
+      },
+    },
+    {
+      name: 'delete_calendar_event',
+      description:
+        'Cancel / delete a Google Calendar event. If the event has external attendees, set confirmed=false first to ask the user before canceling.',
+      input_schema: {
+        type: 'object',
+        properties: {
+          event_id: { type: 'string', description: 'Google Calendar event ID to cancel.' },
+          confirmed: {
+            type: 'boolean',
+            description: 'Must be true after the user confirms canceling an event with attendees.',
+          },
+        },
+        required: ['event_id'],
+      },
+    },
+    {
+      name: 'search_emails',
+      description:
+        'Search or list emails from the user\'s Gmail inbox (supports Gmail search syntax like "from:shona", "is:unread", "newer_than:2d", "invoice").',
+      input_schema: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', description: 'Gmail search query (e.g. "is:unread", "from:sarah", "Kenya Airways").' },
+          unread_only: { type: 'boolean', description: 'If true, only return unread emails.' },
+          max_results: { type: 'number', description: 'Maximum emails to return (default 10, max 25).' },
+        },
+      },
+    },
+    {
+      name: 'read_email',
+      description: 'Read the full body, headers, and attachment names of a specific email by its message_id.',
+      input_schema: {
+        type: 'object',
+        properties: {
+          message_id: { type: 'string', description: 'Gmail message ID returned by search_emails.' },
+        },
+        required: ['message_id'],
+      },
+    },
+    {
+      name: 'draft_email',
+      description: 'Save a draft email (or reply draft) in the user\'s Gmail Drafts folder without sending it.',
+      input_schema: {
+        type: 'object',
+        properties: {
+          to: { type: 'string', description: 'Recipient email address (optional if reply_to_message_id is set).' },
+          subject: { type: 'string', description: 'Email subject line.' },
+          body: { type: 'string', description: 'Plain-text email body.' },
+          cc: { type: 'string', description: 'Optional CC email(s).' },
+          bcc: { type: 'string', description: 'Optional BCC email(s).' },
+          reply_to_message_id: { type: 'string', description: 'Optional Gmail message ID to reply in-thread.' },
+        },
+        required: ['body'],
+      },
+    },
+    {
+      name: 'send_email',
+      description:
+        'Send an email or reply via Gmail. ALWAYS call with confirmed=false first to preview the recipient, subject, and body to the user on WhatsApp; only set confirmed=true after the user explicitly says yes/send.',
+      input_schema: {
+        type: 'object',
+        properties: {
+          to: { type: 'string', description: 'Recipient email address (optional if reply_to_message_id is set).' },
+          subject: { type: 'string', description: 'Email subject line.' },
+          body: { type: 'string', description: 'Plain-text email body.' },
+          cc: { type: 'string', description: 'Optional CC email(s).' },
+          bcc: { type: 'string', description: 'Optional BCC email(s).' },
+          reply_to_message_id: { type: 'string', description: 'Optional Gmail message ID to reply in-thread.' },
+          confirmed: {
+            type: 'boolean',
+            description: 'Must be true ONLY after the user has explicitly confirmed sending this email.',
+          },
+        },
+        required: ['body'],
+      },
+    },
   ];
 }
 
 /**
- * Execute a tool call against `BudgetTrackerClient`.
+ * Execute a tool call against `BudgetTrackerClient`, `GoogleCalendarClient`, or `GmailClient`.
  */
-export async function executeToolCall(toolName, rawArgs = {}, { sheetsClient, userKey = 'default', now = new Date() } = {}) {
+export async function executeToolCall(
+  toolName,
+  rawArgs = {},
+  { sheetsClient, calendarClient = null, gmailClient = null, userKey = 'default', now = new Date() } = {}
+) {
+  const getCalendar = () => calendarClient || new GoogleCalendarClient();
+  const getGmail = () => gmailClient || new GmailClient();
+
+  // Handle Google Calendar & Gmail tools without blocking on Google Sheets settings
+  if (toolName === 'list_calendar_events') {
+    const cal = getCalendar();
+    const startIso = rawArgs.start_date
+      ? (String(rawArgs.start_date).includes('T') ? rawArgs.start_date : parseDate(rawArgs.start_date, now))
+      : toISODate(now);
+    let endIso = rawArgs.end_date
+      ? (String(rawArgs.end_date).includes('T') ? rawArgs.end_date : parseDate(rawArgs.end_date, now))
+      : null;
+    if (!endIso) {
+      const d = new Date(`${String(startIso).slice(0, 10)}T00:00:00Z`);
+      d.setUTCDate(d.getUTCDate() + 7);
+      endIso = d.toISOString().slice(0, 10);
+    }
+    const events = await cal.listEvents({
+      timeMin: startIso,
+      timeMax: endIso,
+      query: rawArgs.query || '',
+      maxResults: rawArgs.max_results || 20,
+    });
+    return {
+      ok: true,
+      count: events.length,
+      range: { start: startIso, end: endIso },
+      events,
+    };
+  }
+
+  if (toolName === 'create_calendar_event') {
+    const cal = getCalendar();
+    const event = await cal.createEvent({
+      summary: rawArgs.summary,
+      startTime: rawArgs.start_time,
+      endTime: rawArgs.end_time,
+      durationMinutes: rawArgs.duration_minutes || 60,
+      description: rawArgs.description || '',
+      location: rawArgs.location || '',
+      attendees: rawArgs.attendees || [],
+      addMeetLink: Boolean(rawArgs.add_meet_link),
+    });
+    return {
+      ok: true,
+      event,
+    };
+  }
+
+  if (toolName === 'update_calendar_event') {
+    const cal = getCalendar();
+    const event = await cal.updateEvent({
+      eventId: rawArgs.event_id,
+      summary: rawArgs.summary,
+      startTime: rawArgs.start_time,
+      endTime: rawArgs.end_time,
+      durationMinutes: rawArgs.duration_minutes,
+      description: rawArgs.description,
+      location: rawArgs.location,
+      attendees: rawArgs.attendees,
+    });
+    return {
+      ok: true,
+      event,
+    };
+  }
+
+  if (toolName === 'delete_calendar_event') {
+    const cal = getCalendar();
+    const existing = await cal.getEvent(rawArgs.event_id);
+    if (!rawArgs.confirmed && existing.attendees && existing.attendees.length > 0) {
+      return {
+        ok: false,
+        requiresConfirmation: true,
+        event: existing,
+        message: `Event "${existing.summary}" (${existing.start}) has ${existing.attendees.length} attendee(s). Ask the user to confirm before canceling and notifying them.`,
+      };
+    }
+    await cal.deleteEvent({ eventId: rawArgs.event_id });
+    return {
+      ok: true,
+      deleted: existing,
+    };
+  }
+
+  if (toolName === 'search_emails') {
+    const gmail = getGmail();
+    const emails = await gmail.listEmails({
+      query: rawArgs.query || '',
+      unreadOnly: Boolean(rawArgs.unread_only),
+      maxResults: rawArgs.max_results || 10,
+    });
+    return {
+      ok: true,
+      count: emails.length,
+      emails,
+    };
+  }
+
+  if (toolName === 'read_email') {
+    const gmail = getGmail();
+    const email = await gmail.getEmail(rawArgs.message_id);
+    return {
+      ok: true,
+      email,
+    };
+  }
+
+  if (toolName === 'draft_email') {
+    const gmail = getGmail();
+    const draft = await gmail.createDraft({
+      to: rawArgs.to,
+      subject: rawArgs.subject || '',
+      body: rawArgs.body || '',
+      cc: rawArgs.cc || '',
+      bcc: rawArgs.bcc || '',
+      replyToMessageId: rawArgs.reply_to_message_id || '',
+    });
+    return {
+      ok: true,
+      draft,
+    };
+  }
+
+  if (toolName === 'send_email') {
+    const gmail = getGmail();
+    if (!rawArgs.confirmed) {
+      let resolvedTo = rawArgs.to || '';
+      let resolvedSubject = rawArgs.subject || '';
+      if (rawArgs.reply_to_message_id && (!resolvedTo || !resolvedSubject)) {
+        const orig = await gmail.getEmail(rawArgs.reply_to_message_id);
+        resolvedTo = resolvedTo || orig.from;
+        resolvedSubject =
+          resolvedSubject ||
+          (orig.subject.toLowerCase().startsWith('re:') ? orig.subject : `Re: ${orig.subject}`);
+      }
+      return {
+        ok: false,
+        requiresConfirmation: true,
+        preview: {
+          to: resolvedTo,
+          cc: rawArgs.cc || '',
+          subject: resolvedSubject || '(No subject)',
+          body: rawArgs.body || '',
+          replyToMessageId: rawArgs.reply_to_message_id || '',
+        },
+        message: 'Show the user the exact To, Subject, and Body and ask them to confirm before calling send_email with confirmed=true.',
+      };
+    }
+
+    const sent = await gmail.sendEmail({
+      to: rawArgs.to,
+      subject: rawArgs.subject || '',
+      body: rawArgs.body || '',
+      cc: rawArgs.cc || '',
+      bcc: rawArgs.bcc || '',
+      replyToMessageId: rawArgs.reply_to_message_id || '',
+    });
+    return {
+      ok: true,
+      sent,
+    };
+  }
+
   const settings = await sheetsClient.getSettings();
 
   switch (toolName) {

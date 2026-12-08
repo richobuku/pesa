@@ -51,6 +51,14 @@ envVarGroups:
         sync: false
       - key: GOOGLE_WEBHOOK_URL
         sync: false
+      - key: GOOGLE_CLIENT_ID
+        sync: false
+      - key: GOOGLE_CLIENT_SECRET
+        sync: false
+      - key: GOOGLE_REFRESH_TOKEN
+        sync: false
+      - key: GOOGLE_CALENDAR_ID
+        value: primary
       - key: ANTHROPIC_API_KEY
         sync: false
       - key: CLAUDE_MODEL

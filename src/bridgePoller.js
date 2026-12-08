@@ -150,6 +150,8 @@ export function startBridgePoller({
         // Skip Pesa's own replies & error alerts to prevent self-trigger loops
         if (
           text.startsWith('✅') ||
+          text.startsWith('📅') ||
+          text.startsWith('✉️') ||
           text.startsWith('🎙️') ||
           text.startsWith('↩️') ||
           text.startsWith('⚠️') ||
