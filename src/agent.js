@@ -393,13 +393,57 @@ async function getAvailableGroqChatModels(apiKey) {
           !id.includes('whisper') &&
           !id.includes('orpheus') &&
           !id.includes('guard') &&
-          !id.includes('safeguard')
+          !id.includes('safeguard') &&
+          !id.includes('allam')
       );
     }
   } catch (err) {
     console.warn('[agent] Failed to query Groq models:', err.message);
   }
   return [];
+}
+
+const CALENDAR_GMAIL_TOOLS = new Set([
+  'list_calendar_events',
+  'create_calendar_event',
+  'update_calendar_event',
+  'delete_calendar_event',
+  'search_emails',
+  'read_email',
+  'draft_email',
+  'send_email',
+]);
+
+function selectToolsAndPromptForGroq({ systemPrompt, tools, text, priorHistory }) {
+  const recentContext = [
+    ...priorHistory.slice(-2).map((m) => String(m.content || '')),
+    String(text || ''),
+  ].join(' ');
+
+  const wantsCalOrMail =
+    /\b(calendar|schedule|meeting|meetings|invite|invites|event|events|reschedule|move|cancel|free|busy|email|emails|gmail|inbox|mail|reply|draft|send|flight|appointment|call|zoom|meet|agenda)\b/i.test(
+      recentContext
+    );
+  const wantsFinance =
+    /\b(ugx|boda|lunch|breakfast|dinner|cash|momo|mobile money|bank|expense|spend|spent|income|salary|loan|debt|repay|transfer|budget|sheet|receipt|tithe|savings|investment|undo|edit|ex-|in-|tr-|\d+\s*k\b|\d+\s*m\b|\d{4,})\b/i.test(
+      recentContext
+    );
+
+  let scopedTools = tools;
+  let scopedPrompt = systemPrompt;
+
+  if (wantsCalOrMail && !wantsFinance) {
+    scopedTools = tools.filter((t) => CALENDAR_GMAIL_TOOLS.has(t.name));
+    // Strip the large Live Workbook Settings table when only Calendar/Gmail is needed
+    const settingsIdx = scopedPrompt.indexOf('## 4. Live Workbook Settings');
+    if (settingsIdx !== -1) {
+      scopedPrompt = scopedPrompt.slice(0, settingsIdx).trim();
+    }
+  } else if (!wantsCalOrMail) {
+    scopedTools = tools.filter((t) => !CALENDAR_GMAIL_TOOLS.has(t.name));
+  }
+
+  return { scopedTools, scopedPrompt };
 }
 
 /**
@@ -419,11 +463,18 @@ async function runGroqFallbackLoop({
   now,
   toolCallsExecuted,
 }) {
-  const openAiTools = tools.map((t) => ({
+  const { scopedTools, scopedPrompt } = selectToolsAndPromptForGroq({
+    systemPrompt,
+    tools,
+    text,
+    priorHistory,
+  });
+
+  const openAiTools = scopedTools.map((t) => ({
     type: 'function',
     function: {
       name: t.name,
-      description: t.description,
+      description: String(t.description || '').slice(0, 180),
       parameters: normalizeSchemaForOpenAi(t.input_schema),
     },
   }));
@@ -444,9 +495,14 @@ async function runGroqFallbackLoop({
     ];
   }
 
+  const compactHistory = priorHistory.slice(-6).map((m) => ({
+    role: m.role,
+    content: String(m.content || '').slice(0, 600),
+  }));
+
   const messages = [
-    { role: 'system', content: systemPrompt },
-    ...priorHistory.map((m) => ({ role: m.role, content: String(m.content) })),
+    { role: 'system', content: scopedPrompt },
+    ...compactHistory,
     { role: 'user', content: userMessageContent },
   ];
 
@@ -517,8 +573,8 @@ async function runGroqFallbackLoop({
         continue;
       }
 
-      // On 404 model_not_found or 400 schema error, try next candidate model immediately
-      if (res.status === 404 || res.status === 400) {
+      // On 404 model_not_found, 400 schema error, or 413 payload too large, try next candidate model immediately
+      if (res.status === 404 || res.status === 400 || res.status === 413) {
         continue;
       }
       break;
