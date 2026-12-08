@@ -72,9 +72,35 @@ function emptyState() {
   return {
     nextId: 1,
     reminders: [],
+    lastFiredByUser: {}, // { [userKey]: reminderId }
     lists: {}, // { [userKey]: { [listName]: [{ text, done, addedAt }] } }
     notes: [], // [{ id, userKey, title, content, updatedAt }]
   };
+}
+
+/**
+ * Compute tomorrow at 09:00 AM in Africa/Kampala (+03:00).
+ */
+export function tomorrowMorningIso(now = new Date()) {
+  const eatMs = now.getTime() + 3 * 60 * 60 * 1000;
+  const eatDate = new Date(eatMs);
+  eatDate.setUTCDate(eatDate.getUTCDate() + 1);
+  const y = eatDate.getUTCFullYear();
+  const m = String(eatDate.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(eatDate.getUTCDate()).padStart(2, '0');
+  return `${y}-${m}-${d}T09:00:00+03:00`;
+}
+
+/**
+ * Format an ISO datetime as local EAT clock time (e.g. "14:25 EAT").
+ */
+export function formatEatTime(isoStr) {
+  const ms = new Date(isoStr).getTime();
+  if (Number.isNaN(ms)) return isoStr;
+  const eat = new Date(ms + 3 * 60 * 60 * 1000);
+  const hh = String(eat.getUTCHours()).padStart(2, '0');
+  const mm = String(eat.getUTCMinutes()).padStart(2, '0');
+  return `${hh}:${mm} EAT`;
 }
 
 export class AssistantStore {
@@ -91,6 +117,7 @@ export class AssistantStore {
       this.state = {
         nextId: Number(raw.nextId) || 1,
         reminders: Array.isArray(raw.reminders) ? raw.reminders : [],
+        lastFiredByUser: raw.lastFiredByUser && typeof raw.lastFiredByUser === 'object' ? raw.lastFiredByUser : {},
         lists: raw.lists && typeof raw.lists === 'object' ? raw.lists : {},
         notes: Array.isArray(raw.notes) ? raw.notes : [],
       };
@@ -213,6 +240,8 @@ export class AssistantStore {
 
       due.push({ ...rem });
       rem.lastSentAt = now.toISOString();
+      if (!this.state.lastFiredByUser) this.state.lastFiredByUser = {};
+      this.state.lastFiredByUser[rem.userKey] = rem.id;
       dirty = true;
 
       if (rem.recurrence && rem.recurrence !== 'none') {
@@ -231,6 +260,89 @@ export class AssistantStore {
 
     if (dirty) this._save();
     return due;
+  }
+
+  getLastFiredReminder(userKey = 'default') {
+    const id = this.state.lastFiredByUser?.[userKey];
+    if (!id) return null;
+    return this.state.reminders.find((r) => r.userKey === userKey && r.id === id) || null;
+  }
+
+  /**
+   * Handle instant zero-LLM snooze / done replies for the latest fired reminder
+   * or an explicit Cloud API button payload (`snooze:R1:30m`, `snooze:R1:1h`, `snooze:R1:tomorrow`).
+   */
+  handleQuickSnoozeReply({ userKey = 'default', text = '', now = new Date() } = {}) {
+    const clean = String(text || '').trim().toLowerCase();
+    if (!clean) return { handled: false };
+
+    // 1. Explicit Cloud API button payload: snooze:<id>:<30m|1h|tomorrow>
+    const btnMatch = clean.match(/^snooze:([a-z0-9]+):(30m|1h|tomorrow)$/);
+    let targetId = btnMatch ? btnMatch[1].toUpperCase() : null;
+    let action = btnMatch ? btnMatch[2] : null;
+
+    // 2. Quick-reply shortcuts ("1", "2", "3", "30m", "1h", "tomorrow", "done") when a reminder recently fired
+    if (!action) {
+      const last = this.getLastFiredReminder(userKey);
+      if (!last) return { handled: false };
+
+      if (/^(1|30m|30\s*mins?|snooze\s+30m|snooze\s+30\s*mins?)$/.test(clean)) {
+        targetId = last.id;
+        action = '30m';
+      } else if (/^(2|1h|1\s*hr|1\s*hour|snooze\s+1h|snooze\s+1\s*hour)$/.test(clean)) {
+        targetId = last.id;
+        action = '1h';
+      } else if (/^(3|tomorrow|tomorrow\s*9\s*am|snooze\s+tomorrow)$/.test(clean)) {
+        targetId = last.id;
+        action = 'tomorrow';
+      } else if (/^(done|✅)$/.test(clean)) {
+        targetId = last.id;
+        action = 'done';
+      }
+    }
+
+    if (!action || !targetId) return { handled: false };
+
+    if (action === 'done') {
+      const completed = this.completeReminder({ userKey, id: targetId });
+      if (!completed) return { handled: false };
+      delete this.state.lastFiredByUser[userKey];
+      this._save();
+      return {
+        handled: true,
+        reply: `✅ Marked "${completed.text}" as done.`,
+      };
+    }
+
+    if (action === '30m') {
+      const snoozed = this.snoozeReminder({ userKey, id: targetId, minutes: 30, now });
+      if (!snoozed) return { handled: false };
+      return {
+        handled: true,
+        reply: `⏰ Snoozed "${snoozed.text}" for 30 mins (until ${formatEatTime(snoozed.dueAt)}).`,
+      };
+    }
+
+    if (action === '1h') {
+      const snoozed = this.snoozeReminder({ userKey, id: targetId, minutes: 60, now });
+      if (!snoozed) return { handled: false };
+      return {
+        handled: true,
+        reply: `⏰ Snoozed "${snoozed.text}" for 1 hour (until ${formatEatTime(snoozed.dueAt)}).`,
+      };
+    }
+
+    if (action === 'tomorrow') {
+      const nextDue = tomorrowMorningIso(now);
+      const snoozed = this.snoozeReminder({ userKey, id: targetId, newDueAt: nextDue, now });
+      if (!snoozed) return { handled: false };
+      return {
+        handled: true,
+        reply: `⏰ Snoozed "${snoozed.text}" until tomorrow at 09:00 EAT (${nextDue.slice(0, 10)}).`,
+      };
+    }
+
+    return { handled: false };
   }
 
   // -------------------------------------------------------------------------

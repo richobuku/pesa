@@ -12,6 +12,7 @@ import path from 'path';
 import Anthropic from '@anthropic-ai/sdk';
 import { buildSystemPrompt } from './prompt.js';
 import { buildToolDefinitions, executeToolCall } from './tools.js';
+import { getSharedAssistantStore } from './reminders.js';
 
 const MAX_HISTORY_MESSAGES = 12; // 6 user/assistant turns
 const MAX_TOOL_ITERATIONS = 8;
@@ -110,6 +111,16 @@ export async function runAgentTurn({
     return {
       reply: '🧹 Conversation memory cleared! Pesa is ready with a clean slate for financial tracking.',
       toolCalls: [],
+    };
+  }
+
+  // Instant zero-LLM handler for reminder Snooze (30 mins / 1 hour / Tomorrow) & Done replies
+  const quickStore = assistantStore || getSharedAssistantStore();
+  const quickSnooze = quickStore.handleQuickSnoozeReply({ userKey, text, now });
+  if (quickSnooze.handled) {
+    return {
+      reply: quickSnooze.reply,
+      toolCalls: [{ name: 'quick_snooze', input: { text }, result: quickSnooze }],
     };
   }
 

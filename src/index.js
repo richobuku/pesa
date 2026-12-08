@@ -18,6 +18,7 @@ import {
   verifyWebhookSignature,
   isAllowedNumber,
   sendWhatsAppMessage,
+  sendWhatsAppButtons,
   downloadWhatsAppMedia,
 } from './whatsapp.js';
 
@@ -174,6 +175,14 @@ export function extractMetaWebhookMessages(payload) {
             text: m.image?.caption || '',
             mediaId: m.image?.id,
             mimeType: m.image?.mime_type || 'image/jpeg',
+          });
+        } else if (type === 'interactive') {
+          const btnReply = m.interactive?.button_reply || m.interactive?.list_reply;
+          out.push({
+            id: m.id,
+            from: m.from,
+            type: 'text',
+            text: btnReply?.id || btnReply?.title || '',
           });
         } else if (type === 'document') {
           out.push({
@@ -453,7 +462,7 @@ export async function runScheduledCheckin(
  */
 export function startReminderTicker({
   assistantStore = getSharedAssistantStore(),
-  sendFn = sendWhatsAppMessage,
+  sendButtonsFn = sendWhatsAppButtons,
   intervalMs = 30000,
 } = {}) {
   const tick = async () => {
@@ -461,9 +470,14 @@ export function startReminderTicker({
       const due = assistantStore.popDueReminders(new Date());
       for (const rem of due) {
         const recNote = rem.recurrence && rem.recurrence !== 'none' ? ` (${rem.recurrence})` : '';
-        const msg = `⏰ *Reminder*${recNote}: ${rem.text}\n_(ID: ${rem.id} — reply "snooze ${rem.id} 1h" if needed)_`;
+        const bodyText = `⏰ *Reminder*${recNote}: ${rem.text}`;
+        const buttons = [
+          { id: `snooze:${rem.id}:30m`, title: 'Snooze 30 mins' },
+          { id: `snooze:${rem.id}:1h`, title: 'Snooze 1 hour' },
+          { id: `snooze:${rem.id}:tomorrow`, title: 'Tomorrow 9 AM' },
+        ];
         const target = `${rem.userKey}@s.whatsapp.net`;
-        await sendFn(target, msg).catch((err) => {
+        await sendButtonsFn(target, bodyText, buttons).catch((err) => {
           console.error(`[reminderTicker] Failed to deliver ${rem.id}:`, err.message);
         });
       }

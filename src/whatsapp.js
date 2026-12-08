@@ -130,6 +130,75 @@ export async function sendWhatsAppMessage(
 }
 
 /**
+ * Send a WhatsApp message with up to 3 quick-reply buttons (e.g. Snooze 30m / 1h / Tomorrow).
+ * - Uses native Meta Cloud API interactive reply buttons when `WHATSAPP_TOKEN` is configured.
+ * - Falls back to a clean numbered quick-reply menu on the personal `whatsmeow` bridge
+ *   (WhatsApp restricts native interactive buttons to Business Cloud API accounts).
+ */
+export async function sendWhatsAppButtons(
+  to,
+  bodyText,
+  buttons = [],
+  {
+    token = process.env.WHATSAPP_TOKEN,
+    phoneNumberId = process.env.WHATSAPP_PHONE_NUMBER_ID,
+    bridgeUrl = process.env.WHATSAPP_BRIDGE_URL || 'http://localhost:8080',
+    fetchImpl = globalThis.fetch,
+  } = {}
+) {
+  const cleanRecipient = String(to || '').replace(/\D/g, '');
+  const trimmedButtons = (buttons || []).slice(0, 3);
+
+  // Mode A: Native Meta WhatsApp Cloud API Interactive Reply Buttons
+  if (token && phoneNumberId && trimmedButtons.length > 0) {
+    const url = `https://graph.facebook.com/v21.0/${phoneNumberId}/messages`;
+    const res = await fetchImpl(url, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        messaging_product: 'whatsapp',
+        recipient_type: 'individual',
+        to: cleanRecipient,
+        type: 'interactive',
+        interactive: {
+          type: 'button',
+          body: { text: String(bodyText || '').slice(0, 1024) },
+          action: {
+            buttons: trimmedButtons.map((b, idx) => ({
+              type: 'reply',
+              reply: {
+                id: String(b.id || `btn_${idx + 1}`).slice(0, 256),
+                title: String(b.title || `Option ${idx + 1}`).slice(0, 20),
+              },
+            })),
+          },
+        },
+      }),
+    });
+
+    if (res.ok) {
+      return await res.json();
+    }
+    // If interactive send fails (e.g. outside 24h window), fall back to plain text/template
+  }
+
+  // Mode B: Personal WhatsApp bridge quick-reply menu
+  const keycaps = ['1️⃣', '2️⃣', '3️⃣'];
+  const menuLines = trimmedButtons.map((b, idx) => `${keycaps[idx] || `${idx + 1}.`} ${b.title}`);
+  const fullText = [bodyText, '', '*Quick reply:*', ...menuLines, '✅ Done'].join('\n');
+
+  return await sendWhatsAppMessage(to, fullText, {
+    token,
+    phoneNumberId,
+    bridgeUrl,
+    fetchImpl,
+  });
+}
+
+/**
  * Send a WhatsApp Utility template message via Meta Cloud API.
  */
 export async function sendWhatsAppTemplate(

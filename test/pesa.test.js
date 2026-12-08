@@ -29,7 +29,7 @@ import {
 import { createWorkbookSheetsApi } from '../src/liveAdapter.js';
 import { executeToolCall, recordUserEntry } from '../src/tools.js';
 import { buildVocabularyPrompt, transcribeAudio } from '../src/transcribe.js';
-import { verifyWebhookSignature, isAllowedNumber, sendWhatsAppMessage } from '../src/whatsapp.js';
+import { verifyWebhookSignature, isAllowedNumber, sendWhatsAppMessage, sendWhatsAppButtons } from '../src/whatsapp.js';
 import {
   isDuplicateMessage,
   resetDedupeCache,
@@ -1064,6 +1064,86 @@ test('32. buildMorningBriefing combines Calendar events, unread Gmail, and pendi
   assert.ok(briefing.includes('Team standup'));
   assert.ok(briefing.includes('Flight Confirmation KQ 412'));
   assert.ok(briefing.includes('Pay electricity bill'));
+});
+
+test('33. Snooze buttons (30 mins / 1 hour / Tomorrow 9 AM) send native buttons or quick-reply menu and handle instant replies', async () => {
+  const store = new AssistantStore({ filePath: null });
+  const { client: sheetsClient } = buildFakeBudgetTrackerWorkbook();
+  const now = new Date('2026-12-08T11:00:00Z'); // 14:00 EAT
+
+  store.createReminder({
+    userKey: '256774963756',
+    text: 'Call Patrick',
+    dueAt: '2026-12-08T13:55:00+03:00',
+  });
+  const due = store.popDueReminders(now);
+  assert.equal(due.length, 1);
+
+  // 1. Test quick reply "1" -> Snooze 30 mins (zero-LLM)
+  const r30 = await runAgentTurn({
+    userKey: '256774963756',
+    text: '1',
+    sheetsClient,
+    assistantStore: store,
+    now,
+  });
+  assert.ok(r30.reply.includes('30 mins'));
+  assert.ok(r30.reply.includes('14:30 EAT'));
+
+  // 2. Test quick reply "2" -> Snooze 1 hour
+  const r1h = await runAgentTurn({
+    userKey: '256774963756',
+    text: '2',
+    sheetsClient,
+    assistantStore: store,
+    now,
+  });
+  assert.ok(r1h.reply.includes('1 hour'));
+  assert.ok(r1h.reply.includes('15:00 EAT'));
+
+  // 3. Test Cloud API button payload "snooze:R1:tomorrow" -> Tomorrow 09:00 EAT
+  const rTom = await runAgentTurn({
+    userKey: '256774963756',
+    text: 'snooze:R1:tomorrow',
+    sheetsClient,
+    assistantStore: store,
+    now,
+  });
+  assert.ok(rTom.reply.includes('tomorrow at 09:00 EAT'));
+  assert.ok(rTom.reply.includes('2026-12-09'));
+
+  // 4. Test sendWhatsAppButtons payload in Cloud API mode and bridge fallback mode
+  const captured = [];
+  const fakeFetch = async (url, opts) => {
+    captured.push({ url, body: JSON.parse(opts.body) });
+    return { ok: true, json: async () => ({ ok: true }) };
+  };
+  await sendWhatsAppButtons(
+    '256774963756',
+    '⏰ *Reminder*: Call Patrick',
+    [
+      { id: 'snooze:R1:30m', title: 'Snooze 30 mins' },
+      { id: 'snooze:R1:1h', title: 'Snooze 1 hour' },
+      { id: 'snooze:R1:tomorrow', title: 'Tomorrow 9 AM' },
+    ],
+    { token: 'tok', phoneNumberId: '123', fetchImpl: fakeFetch }
+  );
+  assert.equal(captured[0].body.type, 'interactive');
+  assert.equal(captured[0].body.interactive.action.buttons.length, 3);
+
+  await sendWhatsAppButtons(
+    '256774963756@s.whatsapp.net',
+    '⏰ *Reminder*: Call Patrick',
+    [
+      { id: 'snooze:R1:30m', title: 'Snooze 30 mins' },
+      { id: 'snooze:R1:1h', title: 'Snooze 1 hour' },
+      { id: 'snooze:R1:tomorrow', title: 'Tomorrow 9 AM' },
+    ],
+    { token: '', phoneNumberId: '', bridgeUrl: 'http://localhost:8080', fetchImpl: fakeFetch }
+  );
+  assert.ok(captured[1].body.message.includes('1️⃣ Snooze 30 mins'));
+  assert.ok(captured[1].body.message.includes('2️⃣ Snooze 1 hour'));
+  assert.ok(captured[1].body.message.includes('3️⃣ Tomorrow 9 AM'));
 });
 
 
