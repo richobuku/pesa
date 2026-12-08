@@ -13,7 +13,8 @@ import { runScheduledCheckin } from '../src/index.js';
 dotenv.config();
 
 async function main() {
-  const kind = (process.argv[2] || 'daily').toLowerCase() === 'weekly' ? 'weekly' : 'daily';
+  const rawKind = (process.argv[2] || 'daily').toLowerCase();
+  const kind = ['morning', 'daily', 'weekly'].includes(rawKind) ? rawKind : 'daily';
   const appUrl = (process.env.APP_URL || '').trim();
   const cronSecret = process.env.CRON_SECRET || 'pesa-cron-secret';
 

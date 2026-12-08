@@ -94,6 +94,7 @@ export async function runAgentTurn({
   sheetsClient,
   calendarClient = null,
   gmailClient = null,
+  assistantStore = null,
   anthropicClient = null,
   now = new Date(),
 }) {
@@ -137,6 +138,7 @@ export async function runAgentTurn({
         sheetsClient,
         calendarClient,
         gmailClient,
+        assistantStore,
         userKey,
         now,
         toolCallsExecuted,
@@ -161,6 +163,7 @@ export async function runAgentTurn({
           sheetsClient,
           calendarClient,
           gmailClient,
+          assistantStore,
           userKey,
           now,
           toolCallsExecuted,
@@ -180,6 +183,7 @@ export async function runAgentTurn({
       sheetsClient,
       calendarClient,
       gmailClient,
+      assistantStore,
       userKey,
       now,
       toolCallsExecuted,
@@ -215,6 +219,7 @@ async function runAnthropicLoop({
   sheetsClient,
   calendarClient,
   gmailClient,
+  assistantStore,
   userKey,
   now,
   toolCallsExecuted,
@@ -295,6 +300,7 @@ async function runAnthropicLoop({
           sheetsClient,
           calendarClient,
           gmailClient,
+          assistantStore,
           userKey,
           now,
         });
@@ -354,18 +360,54 @@ function compactToolResultForGroq(result) {
   if (Array.isArray(slim.items) && slim.items.length > 10) {
     slim.items = slim.items.slice(0, 10);
   }
-  return JSON.stringify(slim);
+  if (Array.isArray(slim.events)) {
+    slim.events = slim.events.slice(0, 12).map((ev) => ({
+      id: ev.id,
+      summary: ev.summary,
+      start: ev.start,
+      end: ev.end,
+      location: ev.location || undefined,
+      attendees: ev.attendees?.length ? ev.attendees.map((a) => a.email) : undefined,
+      meetLink: ev.meetLink || undefined,
+      description: ev.description ? String(ev.description).slice(0, 140) : undefined,
+    }));
+  }
+  if (Array.isArray(slim.emails)) {
+    slim.emails = slim.emails.slice(0, 8).map((m) => ({
+      id: m.id,
+      from: m.from,
+      subject: m.subject,
+      date: m.date,
+      unread: m.unread,
+      snippet: String(m.snippet || '').slice(0, 140),
+    }));
+  }
+  if (slim.email && typeof slim.email === 'object' && slim.email.body) {
+    slim.email = {
+      ...slim.email,
+      body: String(slim.email.body).slice(0, 1400),
+    };
+  }
+  if (Array.isArray(slim.reminders) && slim.reminders.length > 15) {
+    slim.reminders = slim.reminders.slice(0, 15);
+  }
+  const serialized = JSON.stringify(slim);
+  return serialized.length > 4000 ? `${serialized.slice(0, 4000)}..."}` : serialized;
 }
 
 /**
  * Normalize JSON Schema for OpenAI-compatible providers (like Groq) that do not support
- * array `type: ['number', 'string']` in function parameter definitions.
+ * array `type: ['number', 'string']` in function parameter definitions, and trim verbose
+ * descriptions to keep requests comfortably under Groq free-tier TPM limits.
  */
 function normalizeSchemaForOpenAi(schema) {
   if (!schema || typeof schema !== 'object') return schema;
   const copy = { ...schema };
   if (Array.isArray(copy.type)) {
     copy.type = copy.type.includes('string') ? 'string' : copy.type[0];
+  }
+  if (typeof copy.description === 'string' && copy.description.length > 80) {
+    copy.description = `${copy.description.slice(0, 77)}...`;
   }
   if (copy.properties && typeof copy.properties === 'object') {
     const props = {};
@@ -403,7 +445,7 @@ async function getAvailableGroqChatModels(apiKey) {
   return [];
 }
 
-const CALENDAR_GMAIL_TOOLS = new Set([
+const ASSISTANT_TOOLS = new Set([
   'list_calendar_events',
   'create_calendar_event',
   'update_calendar_event',
@@ -412,7 +454,12 @@ const CALENDAR_GMAIL_TOOLS = new Set([
   'read_email',
   'draft_email',
   'send_email',
+  'manage_reminders',
+  'manage_lists',
+  'manage_notes',
 ]);
+
+const MEMORY_TOOLS = new Set(['manage_reminders', 'manage_lists', 'manage_notes']);
 
 function selectToolsAndPromptForGroq({ systemPrompt, tools, text, priorHistory }) {
   const recentContext = [
@@ -424,6 +471,10 @@ function selectToolsAndPromptForGroq({ systemPrompt, tools, text, priorHistory }
     /\b(calendar|schedule|meeting|meetings|invite|invites|event|events|reschedule|move|cancel|free|busy|email|emails|gmail|inbox|mail|reply|draft|send|flight|appointment|call|zoom|meet|agenda)\b/i.test(
       recentContext
     );
+  const wantsMemory =
+    /\b(remind|reminder|reminders|snooze|list|lists|shopping|todo|to-do|packing|note|notes|remember|forget|recall|pin|tin|code|briefing)\b/i.test(
+      recentContext
+    );
   const wantsFinance =
     /\b(ugx|boda|lunch|breakfast|dinner|cash|momo|mobile money|bank|expense|spend|spent|income|salary|loan|debt|repay|transfer|budget|sheet|receipt|tithe|savings|investment|undo|edit|ex-|in-|tr-|\d+\s*k\b|\d+\s*m\b|\d{4,})\b/i.test(
       recentContext
@@ -432,15 +483,20 @@ function selectToolsAndPromptForGroq({ systemPrompt, tools, text, priorHistory }
   let scopedTools = tools;
   let scopedPrompt = systemPrompt;
 
-  if (wantsCalOrMail && !wantsFinance) {
-    scopedTools = tools.filter((t) => CALENDAR_GMAIL_TOOLS.has(t.name));
-    // Strip the large Live Workbook Settings table when only Calendar/Gmail is needed
+  if (wantsMemory && !wantsCalOrMail && !wantsFinance) {
+    scopedTools = tools.filter((t) => MEMORY_TOOLS.has(t.name));
+  } else if ((wantsCalOrMail || wantsMemory) && !wantsFinance) {
+    scopedTools = tools.filter((t) => ASSISTANT_TOOLS.has(t.name));
+  } else if (!wantsCalOrMail && !wantsMemory) {
+    scopedTools = tools.filter((t) => !ASSISTANT_TOOLS.has(t.name));
+  }
+
+  // Strip the large Live Workbook Settings table whenever finance is not needed
+  if ((wantsCalOrMail || wantsMemory) && !wantsFinance) {
     const settingsIdx = scopedPrompt.indexOf('## 4. Live Workbook Settings');
     if (settingsIdx !== -1) {
       scopedPrompt = scopedPrompt.slice(0, settingsIdx).trim();
     }
-  } else if (!wantsCalOrMail) {
-    scopedTools = tools.filter((t) => !CALENDAR_GMAIL_TOOLS.has(t.name));
   }
 
   return { scopedTools, scopedPrompt };
@@ -459,6 +515,7 @@ async function runGroqFallbackLoop({
   sheetsClient,
   calendarClient,
   gmailClient,
+  assistantStore,
   userKey,
   now,
   toolCallsExecuted,
@@ -474,7 +531,7 @@ async function runGroqFallbackLoop({
     type: 'function',
     function: {
       name: t.name,
-      description: String(t.description || '').slice(0, 180),
+      description: String(t.description || '').slice(0, 110),
       parameters: normalizeSchemaForOpenAi(t.input_schema),
     },
   }));
@@ -495,9 +552,9 @@ async function runGroqFallbackLoop({
     ];
   }
 
-  const compactHistory = priorHistory.slice(-6).map((m) => ({
+  const compactHistory = priorHistory.slice(-4).map((m) => ({
     role: m.role,
-    content: String(m.content || '').slice(0, 600),
+    content: String(m.content || '').slice(0, 350),
   }));
 
   const messages = [
@@ -565,8 +622,11 @@ async function runGroqFallbackLoop({
       lastErrText = await res.text().catch(() => '');
       console.warn(`[agent] Groq model ${activeModel} failed (${lastStatus}): ${lastErrText}`);
 
-      // On 429 rate-limit, wait for reset window and retry
+      // On 429 rate-limit: if it's "Request too large", skip straight to the next model
       if (res.status === 429) {
+        if (lastErrText.toLowerCase().includes('request too large')) {
+          continue;
+        }
         const waitMatch = lastErrText.match(/try again in ([0-9.]+)s/i);
         const waitMs = waitMatch ? Math.min(20000, Math.ceil(parseFloat(waitMatch[1]) * 1000) + 300) : 2000;
         await new Promise((r) => setTimeout(r, waitMs));
@@ -613,6 +673,7 @@ async function runGroqFallbackLoop({
           sheetsClient,
           calendarClient,
           gmailClient,
+          assistantStore,
           userKey,
           now,
         });

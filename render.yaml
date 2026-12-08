@@ -25,6 +25,15 @@ services:
         value: 3000
 
   - type: cron
+    name: pesa-morning-briefing
+    env: docker
+    dockerfilePath: ./Dockerfile
+    schedule: "0 5 * * *" # 08:00 EAT (UTC+3)
+    dockerCommand: npm run ping -- morning
+    envVars:
+      - fromGroup: pesa-secrets
+
+  - type: cron
     name: pesa-daily-checkin
     env: docker
     dockerfilePath: ./Dockerfile

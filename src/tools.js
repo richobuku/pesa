@@ -27,6 +27,7 @@ import {
 } from './finance.js';
 import { GoogleCalendarClient } from './calendar.js';
 import { GmailClient } from './gmail.js';
+import { getSharedAssistantStore } from './reminders.js';
 
 /**
  * Per-user stack of recently logged codes in this session so `undo_last` works reliably.
@@ -672,19 +673,192 @@ export function buildToolDefinitions(settings = {}) {
         required: ['body'],
       },
     },
+    {
+      name: 'manage_reminders',
+      description:
+        'Create, list, complete, snooze, or delete one-time or recurring WhatsApp reminders (daily/weekly/monthly).',
+      input_schema: {
+        type: 'object',
+        properties: {
+          action: {
+            type: 'string',
+            enum: ['create', 'list', 'complete', 'snooze', 'delete'],
+            description: 'Action to perform.',
+          },
+          text: { type: 'string', description: 'Reminder message (for create).' },
+          due_at: {
+            type: 'string',
+            description: 'Due datetime in ISO Africa/Kampala format (e.g. "2026-12-09T09:00:00+03:00").',
+          },
+          recurrence: {
+            type: 'string',
+            enum: ['none', 'daily', 'weekly', 'monthly'],
+            description: 'Repeat schedule (default "none").',
+          },
+          id: { type: 'string', description: 'Reminder ID (e.g. "R1") for complete/snooze/delete.' },
+          query: { type: 'string', description: 'Keyword to match a reminder if ID is unknown.' },
+          snooze_minutes: { type: 'number', description: 'Minutes to snooze (default 60).' },
+        },
+        required: ['action'],
+      },
+    },
+    {
+      name: 'manage_lists',
+      description:
+        'Add items to, view, remove items from, or clear named personal lists (e.g. shopping, todo, packing).',
+      input_schema: {
+        type: 'object',
+        properties: {
+          action: {
+            type: 'string',
+            enum: ['add', 'view', 'remove', 'clear'],
+            description: 'Action to perform.',
+          },
+          list_name: { type: 'string', description: 'List name (e.g. "shopping", "todo", "packing").' },
+          items: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Items to add or remove.',
+          },
+        },
+        required: ['action'],
+      },
+    },
+    {
+      name: 'manage_notes',
+      description:
+        'Save, search/recall, or delete second-brain personal notes (e.g. URA TIN, gate codes, ideas, reference numbers).',
+      input_schema: {
+        type: 'object',
+        properties: {
+          action: {
+            type: 'string',
+            enum: ['save', 'search', 'delete'],
+            description: 'Action to perform.',
+          },
+          title: { type: 'string', description: 'Short label/key for the note (e.g. "URA TIN").' },
+          content: { type: 'string', description: 'Full note text to save.' },
+          query: { type: 'string', description: 'Search keyword to recall or delete a note.' },
+          id: { type: 'string', description: 'Note ID (e.g. "N1") for delete.' },
+        },
+        required: ['action'],
+      },
+    },
   ];
 }
 
 /**
- * Execute a tool call against `BudgetTrackerClient`, `GoogleCalendarClient`, or `GmailClient`.
+ * Execute a tool call against `BudgetTrackerClient`, `GoogleCalendarClient`, `GmailClient`, or `AssistantStore`.
  */
 export async function executeToolCall(
   toolName,
   rawArgs = {},
-  { sheetsClient, calendarClient = null, gmailClient = null, userKey = 'default', now = new Date() } = {}
+  {
+    sheetsClient,
+    calendarClient = null,
+    gmailClient = null,
+    assistantStore = null,
+    userKey = 'default',
+    now = new Date(),
+  } = {}
 ) {
   const getCalendar = () => calendarClient || new GoogleCalendarClient();
   const getGmail = () => gmailClient || new GmailClient();
+  const getStore = () => assistantStore || getSharedAssistantStore();
+
+  // Phase 3: Reminders, Lists & Second-Brain Notes
+  if (toolName === 'manage_reminders') {
+    const store = getStore();
+    const action = String(rawArgs.action || 'list').toLowerCase();
+    if (action === 'create') {
+      const reminder = store.createReminder({
+        userKey,
+        text: rawArgs.text,
+        dueAt: rawArgs.due_at,
+        recurrence: rawArgs.recurrence || 'none',
+        now,
+      });
+      return { ok: true, reminder };
+    }
+    if (action === 'list') {
+      const reminders = store.listReminders({ userKey });
+      return { ok: true, count: reminders.length, reminders };
+    }
+    if (action === 'complete') {
+      const completed = store.completeReminder({ userKey, id: rawArgs.id, query: rawArgs.query });
+      return completed ? { ok: true, completed } : { error: 'No matching reminder found.' };
+    }
+    if (action === 'snooze') {
+      const snoozed = store.snoozeReminder({
+        userKey,
+        id: rawArgs.id,
+        query: rawArgs.query,
+        minutes: rawArgs.snooze_minutes || 60,
+        newDueAt: rawArgs.due_at || null,
+        now,
+      });
+      return snoozed ? { ok: true, snoozed } : { error: 'No matching reminder found.' };
+    }
+    if (action === 'delete') {
+      const deleted = store.deleteReminder({ userKey, id: rawArgs.id, query: rawArgs.query });
+      return deleted ? { ok: true, deleted } : { error: 'No matching reminder found.' };
+    }
+    return { error: `Unknown reminder action: ${action}` };
+  }
+
+  if (toolName === 'manage_lists') {
+    const store = getStore();
+    const action = String(rawArgs.action || 'view').toLowerCase();
+    const listName = rawArgs.list_name || 'todo';
+    if (action === 'add') {
+      return {
+        ok: true,
+        ...store.addListItems({ userKey, listName, items: rawArgs.items || [], now }),
+      };
+    }
+    if (action === 'view') {
+      return {
+        ok: true,
+        ...store.getLists({ userKey, listName: rawArgs.list_name || '' }),
+      };
+    }
+    if (action === 'remove') {
+      return {
+        ok: true,
+        ...store.removeListItems({ userKey, listName, items: rawArgs.items || [] }),
+      };
+    }
+    if (action === 'clear') {
+      return {
+        ok: true,
+        ...store.removeListItems({ userKey, listName, clearAll: true }),
+      };
+    }
+    return { error: `Unknown list action: ${action}` };
+  }
+
+  if (toolName === 'manage_notes') {
+    const store = getStore();
+    const action = String(rawArgs.action || 'search').toLowerCase();
+    if (action === 'save') {
+      const note = store.saveNote({
+        userKey,
+        title: rawArgs.title || '',
+        content: rawArgs.content || '',
+        now,
+      });
+      return { ok: true, note };
+    }
+    if (action === 'search') {
+      const notes = store.searchNotes({ userKey, query: rawArgs.query || '' });
+      return { ok: true, count: notes.length, notes };
+    }
+    if (action === 'delete') {
+      const deleted = store.deleteNote({ userKey, id: rawArgs.id, query: rawArgs.query });
+      return deleted ? { ok: true, deleted } : { error: 'No matching note found.' };
+    }
+    return { error: `Unknown note action: ${action}` };
+  }
 
   // Handle Google Calendar & Gmail tools without blocking on Google Sheets settings
   if (toolName === 'list_calendar_events') {

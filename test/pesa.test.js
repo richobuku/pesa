@@ -36,10 +36,12 @@ import {
   enqueueUserTask,
   extractMetaWebhookMessages,
   processIncomingWhatsAppMessage,
+  buildMorningBriefing,
 } from '../src/index.js';
 import { runAgentTurn } from '../src/agent.js';
 import { GoogleCalendarClient, normalizeCalendarDateTime } from '../src/calendar.js';
 import { GmailClient } from '../src/gmail.js';
+import { AssistantStore } from '../src/reminders.js';
 import { auditSheet } from '../scripts/check-sheet.js';
 
 /**
@@ -969,6 +971,99 @@ test('29. normalizeCalendarDateTime handles all-day dates and local EAT datetime
     dateTime: '2026-12-10T14:30:00+03:00',
     timeZone: 'Africa/Kampala',
   });
+});
+
+// ---------------------------------------------------------------------------
+// 30–32: Phase 3 — Reminders, Lists, Notes & Morning Briefing (`src/reminders.js`)
+// ---------------------------------------------------------------------------
+
+test('30. manage_reminders creates one-time & recurring reminders, pops due ones, and advances weekly recurrence', async () => {
+  const store = new AssistantStore({ filePath: null });
+  const { client: sheetsClient } = buildFakeBudgetTrackerWorkbook();
+
+  const oneTime = await executeToolCall(
+    'manage_reminders',
+    { action: 'create', text: 'Call Patrick', due_at: '2026-12-08T10:00:00+03:00', recurrence: 'none' },
+    { sheetsClient, assistantStore: store, userKey: 'u1' }
+  );
+  assert.equal(oneTime.ok, true);
+  assert.equal(oneTime.reminder.id, 'R1');
+
+  const weekly = await executeToolCall(
+    'manage_reminders',
+    { action: 'create', text: 'Review Smartvet cashflow', due_at: '2026-12-08T09:00:00+03:00', recurrence: 'weekly' },
+    { sheetsClient, assistantStore: store, userKey: 'u1' }
+  );
+  assert.equal(weekly.ok, true);
+
+  // Pop due reminders at 10:05 EAT -> both fire; one-time marked sent, weekly advances +7 days
+  const due = store.popDueReminders(new Date('2026-12-08T10:05:00+03:00'));
+  assert.equal(due.length, 2);
+
+  const remaining = store.listReminders({ userKey: 'u1' });
+  assert.equal(remaining.length, 1);
+  assert.equal(remaining[0].text, 'Review Smartvet cashflow');
+  assert.equal(remaining[0].dueAt.slice(0, 10), '2026-12-15');
+});
+
+test('31. manage_lists and manage_notes store, search, update, and remove personal lists and notes', async () => {
+  const store = new AssistantStore({ filePath: null });
+  const { client: sheetsClient } = buildFakeBudgetTrackerWorkbook();
+
+  const added = await executeToolCall(
+    'manage_lists',
+    { action: 'add', list_name: 'shopping', items: ['Milk', 'Eggs', 'Coffee'] },
+    { sheetsClient, assistantStore: store, userKey: 'u1' }
+  );
+  assert.deepEqual(added.items, ['Milk', 'Eggs', 'Coffee']);
+
+  const removed = await executeToolCall(
+    'manage_lists',
+    { action: 'remove', list_name: 'shopping', items: ['eggs'] },
+    { sheetsClient, assistantStore: store, userKey: 'u1' }
+  );
+  assert.deepEqual(removed.items, ['Milk', 'Coffee']);
+
+  await executeToolCall(
+    'manage_notes',
+    { action: 'save', title: 'URA TIN', content: '1004567890' },
+    { sheetsClient, assistantStore: store, userKey: 'u1' }
+  );
+  const found = await executeToolCall(
+    'manage_notes',
+    { action: 'search', query: 'TIN' },
+    { sheetsClient, assistantStore: store, userKey: 'u1' }
+  );
+  assert.equal(found.count, 1);
+  assert.equal(found.notes[0].content, '1004567890');
+});
+
+test('32. buildMorningBriefing combines Calendar events, unread Gmail, and pending reminders', async () => {
+  const { calendarClient } = buildFakeCalendarClient();
+  const { gmailClient } = buildFakeGmailClient();
+  const store = new AssistantStore({ filePath: null });
+
+  await calendarClient.createEvent({
+    summary: 'Team standup',
+    startTime: '2026-12-08T09:00:00+03:00',
+  });
+  store.createReminder({
+    userKey: '256774963756',
+    text: 'Pay electricity bill',
+    dueAt: '2026-12-08T11:00:00+03:00',
+  });
+
+  const briefing = await buildMorningBriefing({
+    userKey: '256774963756',
+    calendarClient,
+    gmailClient,
+    assistantStore: store,
+    now: new Date('2026-12-08T05:00:00Z'),
+  });
+  assert.ok(briefing.includes('Morning Briefing'));
+  assert.ok(briefing.includes('Team standup'));
+  assert.ok(briefing.includes('Flight Confirmation KQ 412'));
+  assert.ok(briefing.includes('Pay electricity bill'));
 });
 
 

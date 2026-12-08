@@ -7,6 +7,10 @@ import http from 'http';
 import { URL } from 'url';
 import dotenv from 'dotenv';
 import { BudgetTrackerClient } from './sheets.js';
+import { GoogleCalendarClient } from './calendar.js';
+import { GmailClient } from './gmail.js';
+import { getSharedAssistantStore } from './reminders.js';
+import { toISODate } from './finance.js';
 import { runAgentTurn } from './agent.js';
 import { transcribeAudio } from './transcribe.js';
 import { startBridgePoller } from './bridgePoller.js';
@@ -279,8 +283,11 @@ export function createPesaServer({
         return;
       }
 
-      // 5. POST /cron/daily or /cron/weekly
-      if (req.method === 'POST' && (pathname === '/cron/daily' || pathname === '/cron/weekly')) {
+      // 5. POST /cron/morning, /cron/daily, or /cron/weekly
+      if (
+        req.method === 'POST' &&
+        (pathname === '/cron/morning' || pathname === '/cron/daily' || pathname === '/cron/weekly')
+      ) {
         const authHeader = req.headers.authorization || '';
         const cronSecret = process.env.CRON_SECRET || 'pesa-cron-secret';
         if (cronSecret && authHeader !== `Bearer ${cronSecret}`) {
@@ -289,7 +296,11 @@ export function createPesaServer({
           return;
         }
 
-        const kind = pathname.endsWith('weekly') ? 'weekly' : 'daily';
+        const kind = pathname.endsWith('morning')
+          ? 'morning'
+          : pathname.endsWith('weekly')
+            ? 'weekly'
+            : 'daily';
         const results = await runScheduledCheckin(kind, {
           sheetsClient,
           anthropicClient,
@@ -313,12 +324,83 @@ export function createPesaServer({
 }
 
 /**
- * Trigger the 20:30 daily check-in ("anything unlogged?") or Sunday 18:00 weekly review.
+ * Build a crisp Memorae-style 8:00 AM EAT morning briefing combining
+ * today's Google Calendar events, top unread Gmail messages, and pending reminders.
+ */
+export async function buildMorningBriefing({
+  userKey,
+  calendarClient = new GoogleCalendarClient(),
+  gmailClient = new GmailClient(),
+  assistantStore = getSharedAssistantStore(),
+  now = new Date(),
+} = {}) {
+  const todayIso = toISODate(now);
+  const lines = [`☀️ *Morning Briefing (${todayIso})*`];
+
+  // 1. Today's Calendar
+  if (calendarClient.isConfigured()) {
+    try {
+      const events = await calendarClient.listEvents({
+        timeMin: `${todayIso}T00:00:00+03:00`,
+        timeMax: `${todayIso}T23:59:59+03:00`,
+        maxResults: 10,
+      });
+      if (events.length > 0) {
+        lines.push('\n📅 *Today\'s Calendar*');
+        for (const ev of events) {
+          const timeLabel = ev.allDay ? 'All day' : String(ev.start).slice(11, 16);
+          lines.push(`• ${timeLabel} — ${ev.summary}`);
+        }
+      } else {
+        lines.push('\n📅 *Today\'s Calendar*: No events scheduled.');
+      }
+    } catch (err) {
+      lines.push(`\n📅 *Calendar*: Could not fetch (${err.message})`);
+    }
+  }
+
+  // 2. Unread Gmail
+  if (gmailClient.isConfigured()) {
+    try {
+      const unread = await gmailClient.listEmails({ unreadOnly: true, maxResults: 5 });
+      if (unread.length > 0) {
+        lines.push(`\n✉️ *Unread Emails (${unread.length})*`);
+        for (const m of unread) {
+          const sender = String(m.from || '').replace(/<[^>]+>/g, '').replace(/"/g, '').trim();
+          lines.push(`• ${sender}: ${m.subject}`);
+        }
+      } else {
+        lines.push('\n✉️ *Unread Emails*: Inbox zero!');
+      }
+    } catch (err) {
+      lines.push(`\n✉️ *Gmail*: Could not fetch (${err.message})`);
+    }
+  }
+
+  // 3. Pending Reminders
+  const reminders = assistantStore.listReminders({ userKey });
+  if (reminders.length > 0) {
+    lines.push(`\n⏰ *Upcoming Reminders (${reminders.length})*`);
+    for (const r of reminders.slice(0, 5)) {
+      const dueStr = String(r.dueAt).slice(0, 16).replace('T', ' ');
+      const recTag = r.recurrence && r.recurrence !== 'none' ? ` [${r.recurrence}]` : '';
+      lines.push(`• ${r.text} (${dueStr}${recTag})`);
+    }
+  }
+
+  return lines.join('\n');
+}
+
+/**
+ * Trigger the 08:00 morning briefing, 20:30 daily check-in, or Sunday 18:00 weekly review.
  */
 export async function runScheduledCheckin(
   kind = 'daily',
   {
     sheetsClient,
+    calendarClient = new GoogleCalendarClient(),
+    gmailClient = new GmailClient(),
+    assistantStore = getSharedAssistantStore(),
     anthropicClient = null,
     sendFn = sendWhatsAppMessage,
     allowedNumbers = process.env.ALLOWED_NUMBERS,
@@ -330,17 +412,33 @@ export async function runScheduledCheckin(
     .map((n) => n.trim().replace(/\D/g, ''))
     .filter(Boolean);
 
-  const prompt =
-    kind === 'weekly'
-      ? 'Generate my Sunday 18:00 weekly money review: check this month overview and cashflow trend, highlight total spent this week/month, bucket status, top leaks, and debt progress in a concise WhatsApp summary.'
-      : 'Perform the 20:30 daily check-in: check what was logged today using find_transactions, summarize today in one line, and ask "Anything unlogged from today?"';
-
   const results = [];
   for (const num of numbers) {
+    if (kind === 'morning') {
+      const reply = await buildMorningBriefing({
+        userKey: num,
+        calendarClient,
+        gmailClient,
+        assistantStore,
+        now,
+      });
+      await sendFn(num, reply);
+      results.push({ number: num, reply });
+      continue;
+    }
+
+    const prompt =
+      kind === 'weekly'
+        ? 'Generate my Sunday 18:00 weekly money review: check this month overview and cashflow trend, highlight total spent this week/month, bucket status, top leaks, and debt progress in a concise WhatsApp summary.'
+        : 'Perform the 20:30 daily check-in: check what was logged today using find_transactions, summarize today in one line, and ask "Anything unlogged from today?"';
+
     const { reply } = await runAgentTurn({
       userKey: num,
       text: prompt,
       sheetsClient,
+      calendarClient,
+      gmailClient,
+      assistantStore,
       anthropicClient,
       now,
     });
@@ -348,6 +446,35 @@ export async function runScheduledCheckin(
     results.push({ number: num, reply });
   }
   return results;
+}
+
+/**
+ * Background ticker that fires due reminders directly to WhatsApp every 30 seconds.
+ */
+export function startReminderTicker({
+  assistantStore = getSharedAssistantStore(),
+  sendFn = sendWhatsAppMessage,
+  intervalMs = 30000,
+} = {}) {
+  const tick = async () => {
+    try {
+      const due = assistantStore.popDueReminders(new Date());
+      for (const rem of due) {
+        const recNote = rem.recurrence && rem.recurrence !== 'none' ? ` (${rem.recurrence})` : '';
+        const msg = `⏰ *Reminder*${recNote}: ${rem.text}\n_(ID: ${rem.id} — reply "snooze ${rem.id} 1h" if needed)_`;
+        const target = `${rem.userKey}@s.whatsapp.net`;
+        await sendFn(target, msg).catch((err) => {
+          console.error(`[reminderTicker] Failed to deliver ${rem.id}:`, err.message);
+        });
+      }
+    } catch (err) {
+      console.error('[reminderTicker] Error:', err.message);
+    }
+  };
+
+  const timer = setInterval(tick, intervalMs);
+  console.log(`⏰ Reminder ticker active (checking every ${Math.round(intervalMs / 1000)}s)`);
+  return () => clearInterval(timer);
 }
 
 function readRawBody(req) {
@@ -370,5 +497,6 @@ if (isMain) {
     if (!process.env.WHATSAPP_TOKEN) {
       startBridgePoller({ sheetsClient });
     }
+    startReminderTicker();
   });
 }

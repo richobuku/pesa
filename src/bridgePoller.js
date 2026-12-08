@@ -152,6 +152,9 @@ export function startBridgePoller({
           text.startsWith('✅') ||
           text.startsWith('📅') ||
           text.startsWith('✉️') ||
+          text.startsWith('⏰') ||
+          text.startsWith('📝') ||
+          text.startsWith('☀️') ||
           text.startsWith('🎙️') ||
           text.startsWith('↩️') ||
           text.startsWith('⚠️') ||
